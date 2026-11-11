@@ -1,7 +1,7 @@
 /*
  *  UMP_Transcoder.c
  *  Functions to convert UMP <-> MIDI 1.0
- *  @280726
+ *  @111126
  *
  * Copyright (c) 2022 - 2026 Benoit BOUCHEZ / KissBox
  * License : MIT
@@ -34,6 +34,10 @@ Release notes
 28/07/2026
 	- Modified bitmask for MIDI 1.0 data fields to 0x7F rather 0xFF (in case UMP packets are corrupted)
 	- Added capability to decode MIDI 2.0 -> MIDI 1.0 in TranscodeUMP_MIDI1()
+
+11/11/2026
+	- Changed default SYSEX reconstruction buffer size to 768
+	- Added function to extract MIDI 1.0 SYSEX chunk from SYSEX7 stream elements (allows to have any size of SYSEX without needing a buffer)
 */
 
 #include "UMP_Transcoder.h"
@@ -503,4 +507,76 @@ unsigned int RebuildSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* D
 
 	return 0;
 }  // RebuildSYSEXFromUMP
+//---------------------------------------------------------------------------
+
+unsigned int GetSYSEXChunkFromUMP (uint32_t* SourceUMP, uint8_t* MIDIMsg)
+{
+	unsigned int SYSEXLen;		// Number of SYSEX bytes in the UMP message
+
+	// Identify SYSEX7 message
+	if ((SourceUMP[0] & 0xF0F00000) == 0x30000000)
+	{  // Complete SYSEX message in one UMP (normally processed by TranscodeUMP_MIDI1, but we can reimplement it here)
+		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		MIDIMsg[0] = 0xF0;
+		
+		// Decode the six bytes even if message contains less bytes
+		MIDIMsg[1] = (SourceUMP[0] >> 8) & 0x7F;
+		MIDIMsg[2] = SourceUMP[0] & 0x7F;
+		MIDIMsg[3] = (SourceUMP[1] >> 24) & 0x7F;
+		MIDIMsg[4] = (SourceUMP[1] >> 16) & 0x7F;
+		MIDIMsg[5] = (SourceUMP[1] >> 8) & 0x7F;
+		MIDIMsg[6] = SourceUMP[1] & 0x7F;
+
+		MIDIMsg[SYSEXLen + 1] = 0xF7;
+
+		return SYSEXLen + 2;	// Add F0 and F7
+	}
+	else if ((SourceUMP[0] & 0xF0F00000) == 0x30100000)
+	{  // System Exclusive Start
+		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		MIDIMsg[0] = 0xF0;
+		
+		// Decode the six bytes even if message contains less bytes
+		MIDIMsg[1] = (SourceUMP[0] >> 8) & 0x7F;
+		MIDIMsg[2] = SourceUMP[0] & 0x7F;
+		MIDIMsg[3] = (SourceUMP[1] >> 24) & 0x7F;
+		MIDIMsg[4] = (SourceUMP[1] >> 16) & 0x7F;
+		MIDIMsg[5] = (SourceUMP[1] >> 8) & 0x7F;
+		MIDIMsg[6] = SourceUMP[1] & 0x7F;
+
+		return SYSEXLen + 1;	// Add F0
+	}
+	else if ((SourceUMP[0] & 0xF0F00000) == 0x30200000)
+	{  // System Exclusive Continue
+		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+
+		// Decode the six bytes even if message contains less bytes
+		MIDIMsg[0] = (SourceUMP[0] >> 8) & 0x7F;
+		MIDIMsg[1] = SourceUMP[0] & 0x7F;
+		MIDIMsg[2] = (SourceUMP[1] >> 24) & 0x7F;
+		MIDIMsg[3] = (SourceUMP[1] >> 16) & 0x7F;
+		MIDIMsg[4] = (SourceUMP[1] >> 8) & 0x7F;
+		MIDIMsg[5] = SourceUMP[1] & 0x7F;
+
+		return SYSEXLen;
+	}
+	else if ((SourceUMP[0] & 0xF0F00000) == 0x30300000)
+	{  // System Exclusive End
+		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+
+		MIDIMsg[0] = (SourceUMP[0] >> 8) & 0x7F;
+		MIDIMsg[1] = SourceUMP[0] & 0x7F;
+		MIDIMsg[2] = (SourceUMP[1] >> 24) & 0x7F;
+		MIDIMsg[3] = (SourceUMP[1] >> 16) & 0x7F;
+		MIDIMsg[4] = (SourceUMP[1] >> 8) & 0x7F;
+		MIDIMsg[5] = SourceUMP[1] & 0x7F;
+
+		MIDIMsg[SYSEXLen] = 0xF7;
+
+		return SYSEXLen + 1;	// Add F7
+	}
+
+	// Default return value if UMP is not MT=3
+	return 0;
+}  // GetSYSEXChunkFromUMP
 //---------------------------------------------------------------------------
