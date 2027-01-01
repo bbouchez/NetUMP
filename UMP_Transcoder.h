@@ -1,7 +1,7 @@
 /*
  *  UMP_Transcoder.h
  *  Functions to convert UMP <-> MIDI 1.0
- *  @111126
+ *  @281226
  *
  * Copyright (c) 2022 - 2026 Benoit BOUCHEZ / KissBox
  * License : MIT
@@ -31,16 +31,13 @@
 
 #include <stdint.h>
 
-// This value covers most of MIDI applications. Redefine it if needed
-#ifndef MAX_SYSEX_SIZE
-#define MAX_SYSEX_SIZE		768
-#endif
-
 //! Control structure to decode UMP SYSEX 7-bit packets into MIDI 1.0 SYSEX
+// IMPORTANT : MaxSYSEXSize and SYSEXBuffer must be initialized before using UMP->MIDI SYSEX decoding function
 typedef struct {
-	unsigned char UMPStarted;		// Avoid processing SYSEX Continue or SYSEX End if a SYSEX Start has not been received
-	unsigned int SYSEXSize;			// Size of rebuilt SYSEX packet
-	uint8_t SYSEXBuffer[MAX_SYSEX_SIZE];
+	unsigned char UMPStarted;			// Block SYSEX Continue or SYSEX End decoding if a SYSEX Start has not been received first
+	unsigned int RebuiltSYSEXSize;		// Size of rebuilt SYSEX packet
+	unsigned int MaxSYSEXSize;			// Size of the buffer pointed by SYSEXBuffer (allows use of buffers of variable size depending on application)
+	uint8_t* PtrSYSEXBuffer;
 } TSYSEX7_Decoder_Control;
 
 #ifdef __cplusplus

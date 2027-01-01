@@ -1,7 +1,7 @@
 /*
  *  UMP_Transcoder.c
  *  Functions to convert UMP <-> MIDI 1.0
- *  @111126
+ *  @281226
  *
  * Copyright (c) 2022 - 2026 Benoit BOUCHEZ / KissBox
  * License : MIT
@@ -38,6 +38,9 @@ Release notes
 11/11/2026
 	- Changed default SYSEX reconstruction buffer size to 768
 	- Added function to extract MIDI 1.0 SYSEX chunk from SYSEX7 stream elements (allows to have any size of SYSEX without needing a buffer)
+
+28/12/2026
+	- Added protection against corrupted SYSEX7 packets with length field > 6 (length field is four bit - value max = 15 - but valid values are 0 to 6 only)
 */
 
 #include "UMP_Transcoder.h"
@@ -399,6 +402,9 @@ unsigned int TranscodeUMP_MIDI1 (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 	if ((SourceUMP[0] & 0xF0F00000) == 0x30000000)
 	{
 		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		// Check that SYSEXLen does not exceed maximum length from UMP specification
+		if (SYSEXLen > 6) return 0;		// Reject packet
+
 		MIDIMsg[0] = 0xF0;
 		// Decode the six bytes even if message is shorter (faster than looping)
 		MIDIMsg[1] = (SourceUMP[0] >> 8) & 0x7F;
@@ -429,44 +435,57 @@ unsigned int RebuildSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* D
 	// - Reinit the decoder (new SYSEX message)
 	// - Set UMPStarted flag
 	// - Add F0 to output buffer
-	// - Read the 6 bytes (maybe 0 to 6 !)
+	// - Read the 6 bytes
 	if ((SourceUMP[0] & 0xF0F00000) == 0x30100000)
 	{
 		Size = (SourceUMP[0] >> 16) & 0x0F;
+		if (Size > 6) return 0;			// In case of invalid MT=3 packet
 
-		Decoder->SYSEXBuffer[0] = 0xF0;
-		Decoder->SYSEXBuffer[1] = (SourceUMP[0] >> 8) & 0x7F;
-		Decoder->SYSEXBuffer[2] = SourceUMP[0] & 0x7F;
-		Decoder->SYSEXBuffer[3] = (SourceUMP[1] >> 24) & 0x7F;
-		Decoder->SYSEXBuffer[4] = (SourceUMP[1] >> 16) & 0x7F;
-		Decoder->SYSEXBuffer[5] = (SourceUMP[1] >> 8) & 0x7F;
-		Decoder->SYSEXBuffer[6] = SourceUMP[1] & 0x7F;
+		Decoder->PtrSYSEXBuffer[0] = 0xF0;
+		Decoder->PtrSYSEXBuffer[1] = (SourceUMP[0] >> 8) & 0x7F;
+		Decoder->PtrSYSEXBuffer[2] = SourceUMP[0] & 0x7F;
+		Decoder->PtrSYSEXBuffer[3] = (SourceUMP[1] >> 24) & 0x7F;
+		Decoder->PtrSYSEXBuffer[4] = (SourceUMP[1] >> 16) & 0x7F;
+		Decoder->PtrSYSEXBuffer[5] = (SourceUMP[1] >> 8) & 0x7F;
+		Decoder->PtrSYSEXBuffer[6] = SourceUMP[1] & 0x7F;
 		Decoder->UMPStarted = 1;
-		Decoder->SYSEXSize = Size+1;
+		Decoder->RebuiltSYSEXSize = Size+1;		// Add the F0
 	}
 
 	// If this is a SYSEX Continue
-	// - Read the 6 bytes (as a SYSEX Continue always contains 6 bytes, otherwise it would be a SYSEX End)
+	// - Read the 6 bytes
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30200000)
 	{
 		if (Decoder->UMPStarted == 0)
 			return 0;
 
-		if (Decoder->SYSEXSize >= MAX_SYSEX_SIZE - 6)
+		Size = (SourceUMP[0] >> 16) & 0x0F;
+		if (Size > 6)  // In case of invalid size, stop reception
+		{
+			Decoder->UMPStarted = 0;
+			return 0;			
+		}
+
+		if (Decoder->RebuiltSYSEXSize + Size > Decoder->MaxSYSEXSize)
 		{  // SYSEX packet is too big to fit into the decoder buffer : reject message
 			Decoder->UMPStarted = 0;
 			return 0;
 		}
 
-		Size = (SourceUMP[0] >> 16) & 0x0F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize+1] = SourceUMP[0] & 0x7F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize+2] = (SourceUMP[1] >> 24) & 0x7F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize+3] = (SourceUMP[1] >> 16) & 0x7F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize+4] = (SourceUMP[1] >> 8) & 0x7F;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize+5] = SourceUMP[1] & 0x7F;
+		if (Size >= 1)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
+		if (Size >= 2)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+1] = SourceUMP[0] & 0x7F;
+		if (Size >= 3)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+2] = (SourceUMP[1] >> 24) & 0x7F;
+		if (Size >= 4)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+3] = (SourceUMP[1] >> 16) & 0x7F;
+		if (Size >= 5)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+4] = (SourceUMP[1] >> 8) & 0x7F;
+		if (Size == 6)
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+5] = SourceUMP[1] & 0x7F;
 
-		Decoder->SYSEXSize += Size;
+		Decoder->RebuiltSYSEXSize += Size;
 	}
 
 	// If this is a SYSEX End
@@ -480,29 +499,40 @@ unsigned int RebuildSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* D
 			return 0;
 
 		Size = (SourceUMP[0] >> 16) & 0x0F;
+		if (Size > 6)
+		{  // In case of invalid size, stop reception
+			Decoder->UMPStarted = 0;
+			return 0;		
+		}
+
+		if (Decoder->RebuiltSYSEXSize + Size + 1 > Decoder->MaxSYSEXSize)		// Add 1 to take the final F7 into account
+		{  // SYSEX packet is too big to fit into the decoder buffer : reject message
+			Decoder->UMPStarted = 0;
+			return 0;
+		}
 
 		if (Size>=1)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
 
 		if (Size>=2)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize+1] = SourceUMP[0] & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+1] = SourceUMP[0] & 0x7F;
 
 		if (Size >= 3)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize + 2] = (SourceUMP[1] >> 24) & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 2] = (SourceUMP[1] >> 24) & 0x7F;
 
 		if (Size >= 4)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize + 3] = (SourceUMP[1] >> 16) & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 3] = (SourceUMP[1] >> 16) & 0x7F;
 
 		if (Size >= 5)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize + 4] = (SourceUMP[1] >> 8) & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 4] = (SourceUMP[1] >> 8) & 0x7F;
 
 		if (Size == 6)
-			Decoder->SYSEXBuffer[Decoder->SYSEXSize + 5] = SourceUMP[1] & 0x7F;
+			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 5] = SourceUMP[1] & 0x7F;
 
-		Decoder->SYSEXSize += Size;
+		Decoder->RebuiltSYSEXSize += Size;
 		Decoder->UMPStarted = 0;
-		Decoder->SYSEXBuffer[Decoder->SYSEXSize] = 0xF7;
-		return Decoder->SYSEXSize+1;
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = 0xF7;
+		return Decoder->RebuiltSYSEXSize+1;
 	}
 
 	return 0;
