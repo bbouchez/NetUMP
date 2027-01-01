@@ -1,7 +1,7 @@
 /*
  *  UMP_Transcoder.c
  *  Functions to convert UMP <-> MIDI 1.0
- *  @281226
+ *  @010127
  *
  * Copyright (c) 2022 - 2026 Benoit BOUCHEZ / KissBox
  * License : MIT
@@ -41,9 +41,15 @@ Release notes
 
 28/12/2026
 	- Added protection against corrupted SYSEX7 packets with length field > 6 (length field is four bit - value max = 15 - but valid values are 0 to 6 only)
+
+01/01/2027
+	- SYSEX decoding from UMP optimized (same function for Start/Contiunue/End packets)
+	- Added protection for Start packet in case the user buffer is too small
 */
 
 #include "UMP_Transcoder.h"
+
+#define UMP_STREAM_ERROR_MARKER		0xFFFFFFFF
 
 unsigned char TranscodeMIDI1_UMP (uint8_t* MIDIBytes, unsigned int MIDI1Length, uint32_t* UMPMessage)
 {
@@ -424,6 +430,42 @@ unsigned int TranscodeUMP_MIDI1 (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 }  // TranscodeUMP_MIDI1
 //---------------------------------------------------------------------------
 
+static unsigned int ExtractSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* Decoder)
+{
+	unsigned int Size;
+
+	Size = (SourceUMP[0] >> 16) & 0x0F;
+	if (Size > 6)  // In case of invalid size, stop reception
+	{
+		Decoder->UMPStarted = 0;
+		return UMP_STREAM_ERROR_MARKER;			
+	}
+
+	if (Decoder->RebuiltSYSEXSize + Size > Decoder->MaxSYSEXSize)
+	{  // SYSEX packet is too big to fit into the decoder buffer : reject message
+		Decoder->UMPStarted = 0;
+		return UMP_STREAM_ERROR_MARKER;
+	}
+
+	if (Size >= 1)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
+	if (Size >= 2)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 1] = SourceUMP[0] & 0x7F;
+	if (Size >= 3)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 2] = (SourceUMP[1] >> 24) & 0x7F;
+	if (Size >= 4)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 3] = (SourceUMP[1] >> 16) & 0x7F;
+	if (Size >= 5)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 4] = (SourceUMP[1] >> 8) & 0x7F;
+	if (Size == 6)
+		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 5] = SourceUMP[1] & 0x7F;
+
+	Decoder->RebuiltSYSEXSize += Size;
+
+	return Size;
+}  // ExtractSYSEXFromUMP
+//---------------------------------------------------------------------------
+
 unsigned int RebuildSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* Decoder)
 {
 	unsigned int Size;
@@ -435,107 +477,49 @@ unsigned int RebuildSYSEXFromUMP(uint32_t* SourceUMP, TSYSEX7_Decoder_Control* D
 	// - Reinit the decoder (new SYSEX message)
 	// - Set UMPStarted flag
 	// - Add F0 to output buffer
-	// - Read the 6 bytes
 	if ((SourceUMP[0] & 0xF0F00000) == 0x30100000)
 	{
-		Size = (SourceUMP[0] >> 16) & 0x0F;
-		if (Size > 6) return 0;			// In case of invalid MT=3 packet
-
-		Decoder->PtrSYSEXBuffer[0] = 0xF0;
-		Decoder->PtrSYSEXBuffer[1] = (SourceUMP[0] >> 8) & 0x7F;
-		Decoder->PtrSYSEXBuffer[2] = SourceUMP[0] & 0x7F;
-		Decoder->PtrSYSEXBuffer[3] = (SourceUMP[1] >> 24) & 0x7F;
-		Decoder->PtrSYSEXBuffer[4] = (SourceUMP[1] >> 16) & 0x7F;
-		Decoder->PtrSYSEXBuffer[5] = (SourceUMP[1] >> 8) & 0x7F;
-		Decoder->PtrSYSEXBuffer[6] = SourceUMP[1] & 0x7F;
 		Decoder->UMPStarted = 1;
-		Decoder->RebuiltSYSEXSize = Size+1;		// Add the F0
+		Decoder->PtrSYSEXBuffer[0] = 0xF0;
+		Decoder->RebuiltSYSEXSize = 1;		// Count the F0
+		ExtractSYSEXFromUMP(SourceUMP, Decoder);
+		return 0;		// SYSEX data not yet available
 	}
 
-	// If this is a SYSEX Continue
+	// SYSEX Continue
 	// - Read the 6 bytes
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30200000)
 	{
-		if (Decoder->UMPStarted == 0)
+		if (Decoder->UMPStarted == 0)		// Continue packet received without a start packet
 			return 0;
 
-		Size = (SourceUMP[0] >> 16) & 0x0F;
-		if (Size > 6)  // In case of invalid size, stop reception
-		{
-			Decoder->UMPStarted = 0;
-			return 0;			
-		}
-
-		if (Decoder->RebuiltSYSEXSize + Size > Decoder->MaxSYSEXSize)
-		{  // SYSEX packet is too big to fit into the decoder buffer : reject message
-			Decoder->UMPStarted = 0;
-			return 0;
-		}
-
-		if (Size >= 1)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
-		if (Size >= 2)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+1] = SourceUMP[0] & 0x7F;
-		if (Size >= 3)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+2] = (SourceUMP[1] >> 24) & 0x7F;
-		if (Size >= 4)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+3] = (SourceUMP[1] >> 16) & 0x7F;
-		if (Size >= 5)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+4] = (SourceUMP[1] >> 8) & 0x7F;
-		if (Size == 6)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+5] = SourceUMP[1] & 0x7F;
-
-		Decoder->RebuiltSYSEXSize += Size;
+		ExtractSYSEXFromUMP(SourceUMP, Decoder);
+		return 0;		// SYSEX data not yet available
 	}
 
-	// If this is a SYSEX End
-	// - Get the remaining size
+	// SYSEX End
 	// - Add the F7 to the buffer
 	// - Reset UMPStarted flag
 	// - Return the size, to inform that packet is ready
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30300000)
 	{
-		if (Decoder->UMPStarted == 0)
+		if (Decoder->UMPStarted == 0)		// End packet received without a start packet
 			return 0;
 
-		Size = (SourceUMP[0] >> 16) & 0x0F;
-		if (Size > 6)
-		{  // In case of invalid size, stop reception
-			Decoder->UMPStarted = 0;
-			return 0;		
-		}
+		Size = ExtractSYSEXFromUMP(SourceUMP, Decoder);
+		if (Size == UMP_STREAM_ERROR_MARKER) return 0;		// Packet can not be decoded
 
-		if (Decoder->RebuiltSYSEXSize + Size + 1 > Decoder->MaxSYSEXSize)		// Add 1 to take the final F7 into account
-		{  // SYSEX packet is too big to fit into the decoder buffer : reject message
-			Decoder->UMPStarted = 0;
-			return 0;
-		}
-
-		if (Size>=1)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = (SourceUMP[0] >> 8) & 0x7F;
-
-		if (Size>=2)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize+1] = SourceUMP[0] & 0x7F;
-
-		if (Size >= 3)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 2] = (SourceUMP[1] >> 24) & 0x7F;
-
-		if (Size >= 4)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 3] = (SourceUMP[1] >> 16) & 0x7F;
-
-		if (Size >= 5)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 4] = (SourceUMP[1] >> 8) & 0x7F;
-
-		if (Size == 6)
-			Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize + 5] = SourceUMP[1] & 0x7F;
-
-		Decoder->RebuiltSYSEXSize += Size;
 		Decoder->UMPStarted = 0;
+
+		// Make sure the final F7 can fit in the buffer before adding it
+		if (Decoder->RebuiltSYSEXSize >= Decoder->MaxSYSEXSize)
+			return 0;
+
 		Decoder->PtrSYSEXBuffer[Decoder->RebuiltSYSEXSize] = 0xF7;
-		return Decoder->RebuiltSYSEXSize+1;
+		return Decoder->RebuiltSYSEXSize+1;				// Add the final F7 to the total size and inform that SYSEX packet is available
 	}
 
-	return 0;
+	return 0;		// Packet can not be decoded
 }  // RebuildSYSEXFromUMP
 //---------------------------------------------------------------------------
 
@@ -547,6 +531,9 @@ unsigned int GetSYSEXChunkFromUMP (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 	if ((SourceUMP[0] & 0xF0F00000) == 0x30000000)
 	{  // Complete SYSEX message in one UMP (normally processed by TranscodeUMP_MIDI1, but we can reimplement it here)
 		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		if (SYSEXLen > 6)
+			return 0;		// Invalid packet size
+
 		MIDIMsg[0] = 0xF0;
 		
 		// Decode the six bytes even if message contains less bytes
@@ -564,6 +551,9 @@ unsigned int GetSYSEXChunkFromUMP (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30100000)
 	{  // System Exclusive Start
 		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		if (SYSEXLen > 6)
+			return 0;		// Invalid packet size
+
 		MIDIMsg[0] = 0xF0;
 		
 		// Decode the six bytes even if message contains less bytes
@@ -579,6 +569,8 @@ unsigned int GetSYSEXChunkFromUMP (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30200000)
 	{  // System Exclusive Continue
 		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		if (SYSEXLen > 6)
+			return 0;		// Invalid packet size
 
 		// Decode the six bytes even if message contains less bytes
 		MIDIMsg[0] = (SourceUMP[0] >> 8) & 0x7F;
@@ -593,6 +585,8 @@ unsigned int GetSYSEXChunkFromUMP (uint32_t* SourceUMP, uint8_t* MIDIMsg)
 	else if ((SourceUMP[0] & 0xF0F00000) == 0x30300000)
 	{  // System Exclusive End
 		SYSEXLen = (SourceUMP[0] >> 16) & 0x0F;
+		if (SYSEXLen > 6)
+			return 0;		// Invalid packet size
 
 		MIDIMsg[0] = (SourceUMP[0] >> 8) & 0x7F;
 		MIDIMsg[1] = SourceUMP[0] & 0x7F;

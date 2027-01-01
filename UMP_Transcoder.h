@@ -1,7 +1,7 @@
 /*
  *  UMP_Transcoder.h
  *  Functions to convert UMP <-> MIDI 1.0
- *  @281226
+ *  @010127
  *
  * Copyright (c) 2022 - 2026 Benoit BOUCHEZ / KissBox
  * License : MIT
